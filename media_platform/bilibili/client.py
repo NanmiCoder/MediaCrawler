@@ -44,6 +44,10 @@ from .field import CommentOrderType, SearchOrderType
 from .help import BilibiliSign
 from .media import DASH_FNVAL
 
+# /x/v2/reply/wbi/main returns -403 when img_key/sub_key are stale.
+# -352 is risk control, not a bad signature, and must not trigger a refresh.
+_WBI_SIGN_FAILURE_CODES = {-403}
+
 
 def _extract_pinned_comments(value: Any) -> List[Dict]:
     if isinstance(value, dict):
@@ -56,6 +60,9 @@ def _extract_pinned_comments(value: Any) -> List[Dict]:
 
 
 class BilibiliClient(AbstractApiClient, ProxyRefreshMixin):
+    # Keys loaded from /x/web-interface/nav. localStorage keys are not stored
+    # here; Bilibili rotates them and a cached page copy signs as -403.
+    _wbi_keys: Optional[Tuple[str, str]] = None
 
     def __init__(
         self,
@@ -89,62 +96,101 @@ class BilibiliClient(AbstractApiClient, ProxyRefreshMixin):
             utils.logger.error(f"[BilibiliClient.request] Failed to decode JSON from response. status_code: {response.status_code}, response_text: {response.text}")
             raise DataFetchError(f"Failed to decode JSON, content: {response.text}")
         if data.get("code") != 0:
-            raise DataFetchError(data.get("message", "unkonw error"))
+            code = data.get("code")
+            message = data.get("message", "unkonw error")
+            error = DataFetchError(f"{message} (code={code})")
+            error.code = code
+            raise error
         else:
             return data.get("data", {})
 
-    async def pre_request_data(self, req_data: Dict) -> Dict:
+    async def pre_request_data(self, req_data: Dict, *, force_refresh: bool = False) -> Dict:
         """
         Send request to sign request parameters
         Need to get wbi_img_urls parameter from localStorage, value as follows:
         https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png-https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png
         :param req_data:
+        :param force_refresh: Ignore localStorage and cached keys; reload from nav.
         :return:
         """
         if not req_data:
             return {}
-        img_key, sub_key = await self.get_wbi_keys()
+        img_key, sub_key = await self.get_wbi_keys(force_refresh=force_refresh)
         return BilibiliSign(img_key, sub_key).sign(req_data)
 
-    async def get_wbi_keys(self) -> Tuple[str, str]:
+    async def get_wbi_keys(self, *, force_refresh: bool = False) -> Tuple[str, str]:
         """
-        Get the latest img_key and sub_key
+        Get img_key and sub_key for WBI signing.
+
+        localStorage is used until a signed request is rejected. force_refresh
+        skips that copy and loads the current keys from /x/web-interface/nav.
+        Keys loaded from nav are kept so the next sign does not go back to a
+        stale localStorage value.
         :return:
         """
-        wbi_img_urls = ""
-        try:
-            local_storage = await self.playwright_page.evaluate("() => window.localStorage")
-            wbi_img_urls = local_storage.get("wbi_img_urls", "")
-            if not wbi_img_urls:
-                img_url_from_storage = local_storage.get("wbi_img_url")
-                sub_url_from_storage = local_storage.get("wbi_sub_url")
-                if img_url_from_storage and sub_url_from_storage:
-                    wbi_img_urls = f"{img_url_from_storage}-{sub_url_from_storage}"
-        except Exception:
-            # The page/context may have been closed (e.g. TargetClosedError); fall back to the nav API below.
+        if not force_refresh and self._wbi_keys is not None:
+            return self._wbi_keys
+
+        img_url = ""
+        sub_url = ""
+        loaded_from_nav = False
+        if not force_refresh:
             wbi_img_urls = ""
-        if wbi_img_urls and "-" in wbi_img_urls:
-            img_url, sub_url = wbi_img_urls.split("-")
-        else:
+            try:
+                local_storage = await self.playwright_page.evaluate("() => window.localStorage")
+                wbi_img_urls = local_storage.get("wbi_img_urls", "")
+                if not wbi_img_urls:
+                    img_url_from_storage = local_storage.get("wbi_img_url")
+                    sub_url_from_storage = local_storage.get("wbi_sub_url")
+                    if img_url_from_storage and sub_url_from_storage:
+                        wbi_img_urls = f"{img_url_from_storage}-{sub_url_from_storage}"
+            except Exception:
+                # The page/context may have been closed (e.g. TargetClosedError); fall back to the nav API below.
+                wbi_img_urls = ""
+            if wbi_img_urls and "-" in wbi_img_urls:
+                img_url, sub_url = wbi_img_urls.split("-")
+        if force_refresh or not img_url or not sub_url:
             resp = await self.request(
                 method="GET",
                 url=self._host + "/x/web-interface/nav",
                 headers=self.headers,
             )
-            img_url: str = resp['wbi_img']['img_url']
-            sub_url: str = resp['wbi_img']['sub_url']
+            img_url = resp['wbi_img']['img_url']
+            sub_url = resp['wbi_img']['sub_url']
+            loaded_from_nav = True
         img_key = img_url.rsplit('/', 1)[1].split('.')[0]
         sub_key = sub_url.rsplit('/', 1)[1].split('.')[0]
+        if loaded_from_nav:
+            self._wbi_keys = (img_key, sub_key)
         return img_key, sub_key
 
     async def get(self, uri: str, params=None, enable_params_sign: bool = True) -> Dict:
-        final_uri = uri
-        if enable_params_sign:
-            params = await self.pre_request_data(params)
-        if isinstance(params, dict):
-            final_uri = (f"{uri}?"
-                         f"{urlencode(params)}")
-        return await self.request(method="GET", url=f"{self._host}{final_uri}", headers=self.headers)
+        async def send(force_refresh: bool) -> Dict:
+            # BilibiliSign.sign mutates its input (adds wts). Copy so a rejected
+            # signature can be rebuilt from the original params.
+            request_params = params
+            if enable_params_sign:
+                raw = dict(params) if isinstance(params, dict) else params
+                request_params = await self.pre_request_data(raw, force_refresh=force_refresh)
+            final_uri = uri
+            if isinstance(request_params, dict):
+                final_uri = f"{uri}?{urlencode(request_params)}"
+            return await self.request(method="GET", url=f"{self._host}{final_uri}", headers=self.headers)
+
+        try:
+            return await send(False)
+        except DataFetchError as exc:
+            if (
+                not enable_params_sign
+                or not params
+                or getattr(exc, "code", None) not in _WBI_SIGN_FAILURE_CODES
+            ):
+                raise
+            utils.logger.warning(
+                f"[BilibiliClient.get] WBI signature rejected (code={exc.code}) for {uri}. "
+                "Refreshing img_key/sub_key from /x/web-interface/nav and retrying once."
+            )
+            return await send(True)
 
     async def post(self, uri: str, data: dict) -> Dict:
         data = await self.pre_request_data(data)
@@ -288,19 +334,28 @@ class BilibiliClient(AbstractApiClient, ProxyRefreshMixin):
         is_first_page = True
         while not is_end and len(result) < max_count:
             comments_res = None
+            fetch_error: Optional[DataFetchError] = None
             for attempt in range(max_retries):
                 try:
                     comments_res = await self.get_video_comments(video_id, CommentOrderType.DEFAULT, next_page)
                     break  # Success
                 except DataFetchError as e:
+                    fetch_error = e
                     if attempt < max_retries - 1:
                         delay = 5 * (2**attempt) + random.uniform(0, 1)
                         utils.logger.warning(f"[BilibiliClient.get_video_all_comments] Retrying video_id {video_id} in {delay:.2f}s... (Attempt {attempt + 1}/{max_retries})")
                         await asyncio.sleep(delay)
                     else:
-                        utils.logger.error(f"[BilibiliClient.get_video_all_comments] Max retries reached for video_id: {video_id}. Skipping comments. Error: {e}")
-                        is_end = True
-                        break
+                        # A failed page is not the end of the feed. Leave next_page
+                        # where it is and surface the error instead of returning as
+                        # if every comment had been crawled.
+                        utils.logger.error(
+                            f"[BilibiliClient.get_video_all_comments] Failed to fetch comments for video_id: {video_id} "
+                            f"at cursor next={next_page} after {max_retries} attempts. "
+                            f"Not the end of the comment feed; cursor left unchanged. Error: {e}"
+                        )
+            if fetch_error is not None and comments_res is None:
+                raise fetch_error
             if not comments_res:
                 break
 
