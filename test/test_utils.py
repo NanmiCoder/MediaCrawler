@@ -60,3 +60,15 @@ def test_rfc2822_to_timestamp_agrees_with_china_datetime():
     assert utils.rfc2822_to_timestamp(rfc2822_time) == int(
         utils.rfc2822_to_china_datetime(rfc2822_time).timestamp()
     )
+
+
+def test_convert_str_cookie_to_dict_preserves_equals_in_value():
+    cookie_dict = utils.convert_str_cookie_to_dict(
+        "session=abc==def; webId=1190c4d3c; token=a=b=c"
+    )
+
+    assert cookie_dict == {
+        "session": "abc==def",
+        "webId": "1190c4d3c",
+        "token": "a=b=c",
+    }
